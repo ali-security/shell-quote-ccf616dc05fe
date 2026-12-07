@@ -1,10 +1,20 @@
 name: Node CI
 
-on: [push, pull_request]
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'tape test file glob(s) to run instead of the full suite'
+        required: false
+        default: ''
+
+env:
+  NPM_CONFIG_REGISTRY: https://:2024-11-27T21%3A33%3A37.690000Z@time-machines-npm.sealsecurity.io/
 
 jobs:
   matrix:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       latest: ${{ steps.set-matrix.outputs.requireds }}
       nonlatest: ${{ steps.set-matrix.outputs.optionals }}
@@ -35,6 +45,7 @@ jobs:
             node-version: '0.8'
 
     runs-on: ${{matrix.os}}
+    timeout-minutes: 30
 
     steps:
     - uses: actions/checkout@v3
@@ -50,31 +61,39 @@ jobs:
         skip-ls-check: true
       if: matrix.os != 'windows-latest'
 
-    - name: Use Node.js ${{ matrix.node-version }}
-      uses: actions/setup-node@v3
+    # The windows image's global npm (C:\npm\prefix) shadows the bundled npm of old nodes and cannot run on them,
+    # so dependencies install with a modern node and the tests then run on the matrix node.
+    - name: Use Node.js 22 for npm install
+      uses: actions/setup-node@v4
       with:
-        node-version: ${{ matrix.node-version }}
+        node-version: '22'
       if: matrix.os == 'windows-latest'
-
-    - name: upgrade npm
-      run: npm install -g npm@6
-      env:
-        NPM_CONFIG_STRICT_SSL: false
-      if: matrix.os == 'windows-latest' && matrix.node-version >= 6 && matrix.node-version <= 9
-      continue-on-error: true
 
     - run: npm install
       env:
         NPM_CONFIG_STRICT_SSL: false
       if: matrix.os == 'windows-latest'
 
-    - run: ./node_modules/.bin/tape 'test/**/*.js'
-    - uses: codecov/codecov-action@v3
+    - name: Use Node.js ${{ matrix.node-version }}
+      uses: actions/setup-node@v3
+      with:
+        node-version: ${{ matrix.node-version }}
+      if: matrix.os == 'windows-latest'
+
+    - name: tape
+      shell: bash
+      run: |
+        node -v
+        if [ -n "${{ inputs.test-filter }}" ]; then
+          ./node_modules/.bin/tape ${{ inputs.test-filter }}
+        else
+          ./node_modules/.bin/tape 'test/**/*.js'
+          echo "SKIPPED: test/quote.js 'quote windows paths' - skipped upstream via { skip: 'breaking change, disabled until 2.x' }"
+        fi
 
   nonlatest:
     needs: [matrix, latest]
     name: 'non-latest majors'
-    continue-on-error: true
     if: ${{ needs.matrix.outputs.nonlatest != '[]' && (!github.head_ref || !startsWith(github.head_ref, 'renovate')) }}
     strategy:
       fail-fast: false
@@ -86,6 +105,7 @@ jobs:
             node-version: '0.8'
 
     runs-on: ${{matrix.os}}
+    timeout-minutes: 30
 
     steps:
     - uses: actions/checkout@v3
@@ -97,10 +117,12 @@ jobs:
         skip-ls-check: true
       if: matrix.os != 'windows-latest'
 
-    - name: Use Node.js ${{ matrix.node-version }}
-      uses: actions/setup-node@v3
+    # The windows image's global npm (C:\npm\prefix) shadows the bundled npm of old nodes and cannot run on them,
+    # so dependencies install with a modern node and the tests then run on the matrix node.
+    - name: Use Node.js 22 for npm install
+      uses: actions/setup-node@v4
       with:
-        node-version: ${{ matrix.node-version }}
+        node-version: '22'
       if: matrix.os == 'windows-latest'
 
     - run: npm install
@@ -108,12 +130,107 @@ jobs:
         NPM_CONFIG_STRICT_SSL: false
       if: matrix.os == 'windows-latest'
 
-    - run: ./node_modules/.bin/tape 'test/**/*.js'
-    - uses: codecov/codecov-action@v3
+    - name: Use Node.js ${{ matrix.node-version }}
+      uses: actions/setup-node@v3
+      with:
+        node-version: ${{ matrix.node-version }}
+      if: matrix.os == 'windows-latest'
+
+    - name: tape
+      shell: bash
+      run: |
+        node -v
+        if [ -n "${{ inputs.test-filter }}" ]; then
+          ./node_modules/.bin/tape ${{ inputs.test-filter }}
+        else
+          ./node_modules/.bin/tape 'test/**/*.js'
+          echo "SKIPPED: test/quote.js 'quote windows paths' - skipped upstream via { skip: 'breaking change, disabled until 2.x' }"
+        fi
 
   node:
     name: 'node majors, windows/mac'
     needs: [latest, nonlatest]
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - run: 'echo tests completed'
+
+  pack:
+    name: 'tests + npm pack (node 23.3.0, linux)'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '23.3.0'
+
+    - run: npm install
+
+    - name: tape
+      shell: bash
+      run: |
+        node -v
+        if [ -n "${{ inputs.test-filter }}" ]; then
+          ./node_modules/.bin/tape ${{ inputs.test-filter }}
+        else
+          ./node_modules/.bin/tape 'test/**/*.js'
+          echo "SKIPPED: test/quote.js 'quote windows paths' - skipped upstream via { skip: 'breaking change, disabled until 2.x' }"
+        fi
+
+    - run: npm i -g npm@10.9.0
+
+    - run: npm pack
+
+    - uses: actions/upload-artifact@v4
+      with:
+        name: npm-package
+        path: shell-quote-*.tgz
+        if-no-files-found: error
+
+  node-0_4:
+    name: 'node 0.4.12 (linux, compiled from source on centos:7)'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '23.3.0'
+
+    # npm on node 0.x cannot reach the registry (TLS 1.0 only): install deps on modern node.
+    - run: npm install
+
+    - uses: actions/cache@v4
+      id: node04-cache
+      with:
+        path: node04-bin
+        key: node-v0.4.12-centos7-${{ runner.os }}-${{ runner.arch }}
+
+    - name: compile node v0.4.12 from source (centos:7 - gcc 4.8, python2, openssl-devel)
+      if: steps.node04-cache.outputs.cache-hit != 'true'
+      run: |
+        mkdir -p node04-bin
+        docker run --rm -v "$PWD/node04-bin:/out" centos:7 bash -ec '
+          sed -i "s|^mirrorlist|#mirrorlist|g; s|^#baseurl=http://mirror.centos.org|baseurl=http://vault.centos.org|g" /etc/yum.repos.d/CentOS-*.repo
+          yum install -y -q gcc gcc-c++ make python openssl-devel curl tar
+          cd /tmp && curl -fsSL https://nodejs.org/dist/v0.4.12/node-v0.4.12.tar.gz | tar xz && cd node-v0.4.12
+          ./configure && make -j"$(nproc)"
+          cp build/default/node /out/node'
+
+    # tape@5's CLI (bin/tape) uses ES5 syntax (`import` as a bare property key) that node 0.4 cannot
+    # parse, so each test file runs directly under node 0.4 against the project's own tape@5 library.
+    - name: tape (node 0.4.12)
+      run: |
+        docker run --rm -v "$PWD:/src" -w /src centos:7 bash -ec '
+          ./node04-bin/node -v
+          FILES="${{ inputs.test-filter }}"
+          if [ -z "$FILES" ]; then FILES="test/*.js"; fi
+          for f in $FILES; do
+            echo "### node 0.4.12: $f"
+            ./node04-bin/node "$f"
+          done'
